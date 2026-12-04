@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/luna-core",
+    "crates/luna-bridge",
+    "crates/luna-media",
+    "crates/luna-ui",
+    "crates/luna-app",
+]
+
+[workspace.package]
+version = "2.1.0-alpha.1"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "process", "sync", "time", "net"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "stream"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rfd = "0.15"
+open = "5.3"
+url = "2.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+cpal = "0.15"
+gpui-kit = "0.12.0"
+
+luna-core = { path = "crates/luna-core" }
+luna-bridge = { path = "crates/luna-bridge" }
+luna-media = { path = "crates/luna-media" }
+luna-ui = { path = "crates/luna-ui" }

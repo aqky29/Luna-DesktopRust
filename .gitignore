@@ -1,3 +1,8 @@
+# Rust / Cargo Build Artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
 # Environment & Secret Credentials
 .env
 .env.*
