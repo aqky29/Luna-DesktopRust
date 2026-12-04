@@ -25,6 +25,7 @@ def generate_shorts(
     out_dir: Optional[str] = None,
     progress_hook: Optional[Callable] = None,
     cancel_event: Optional[threading.Event] = None,
+    layout_mode: str = "standard",
 ) -> Dict:
     """Run the full pipeline and return a structured result."""
     if cancel_event is not None and cancel_event.is_set():
@@ -78,6 +79,7 @@ def generate_shorts(
         # videos to fail, so the pipeline does not pass cues at all for now.
         transcript_segments=[],
         cancel_event=cancel_event,
+        layout_mode=layout_mode,
     )
 
     # A job with no clips must fail visibly instead of reporting success with an empty result.

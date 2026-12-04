@@ -141,6 +141,66 @@ def _probe_dims(path: str) -> Tuple[int, int, float]:
     return width, height, fps
 
 
+def _probe_duration(path: str) -> float:
+    """Return media duration in seconds via ffprobe, or 0.0 if unknown."""
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            path,
+        ]
+        out = _run_ffmpeg(cmd, timeout=30).stdout.strip()
+        val = float(out)
+        return val if math.isfinite(val) and val > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def normalize_layout_mode(value: Optional[str]) -> str:
+    """Normalize layout_mode to 'standard', 'podcast', or 'gaming'."""
+    cleaned = str(value or "standard").strip().lower()
+    if cleaned in ("podcast", "gaming"):
+        return cleaned
+    return "standard"
+
+
+def _even(val: float, lo: int = 2, hi: Optional[int] = None) -> int:
+    n = int(round(val))
+    n = n - (n % 2)
+    if hi is not None:
+        hi_even = max(lo, hi - (hi % 2))
+        n = min(hi_even, n)
+    return max(lo, n)
+
+
+def _clamp_crop_rect(
+    cx: float, cy: float, box_w: float, box_h: float, src_w: int, src_h: int
+) -> Tuple[int, int, int, int]:
+    """Clamp a centered crop box cleanly within source bounds with even dimensions."""
+    w = _even(box_w, lo=2, hi=src_w)
+    h = _even(box_h, lo=2, hi=src_h)
+    max_x = max(0, src_w - w)
+    max_y = max(0, src_h - h)
+    x = int(round(cx - w * 0.5))
+    y = int(round(cy - h * 0.5))
+    x = max(0, min(max_x, x - (x % 2)))
+    y = max(0, min(max_y, y - (y % 2)))
+    return (x, y, w, h)
+
+
+def _target_output_dims(src_w: int, src_h: int, aspect_ratio: str) -> Tuple[int, int]:
+    """Return crisp even output (width, height) for split/stacked layouts."""
+    hd = max(src_w, src_h) >= 1200
+    if aspect_ratio == "9:16":
+        return (1080, 1920) if hd else (720, 1280)
+    if aspect_ratio == "3:4":
+        return (1080, 1440) if hd else (720, 960)
+    if aspect_ratio == "1:1":
+        return (1080, 1080) if hd else (720, 720)
+    return _crop_box(src_w, src_h, aspect_ratio)
+
+
 def _crop_box(src_w: int, src_h: int, aspect_ratio: str) -> Tuple[int, int]:
     """Largest crop_w x crop_h that fits inside the source frame at target ratio."""
     target_ratio = _ratio(aspect_ratio)
@@ -676,9 +736,15 @@ def _sample_face_centers(
         print("[clip/local] no face detector available, using static center crop", flush=True)
         return [static_origin]
 
-    sample_fps = FACE_TRACK_SAMPLE_FPS
+    clip_dur = max(0.1, end_time - start_time)
+    if clip_dur > 600.0:
+        sample_fps = 1.0
+    elif clip_dur > 120.0:
+        sample_fps = 2.0
+    else:
+        sample_fps = FACE_TRACK_SAMPLE_FPS
     safe_fps = fps if fps and fps > 0 else 30.0
-    total_frames = int(max(1.0, round((end_time - start_time) * safe_fps)))
+    total_frames = int(max(1.0, round(clip_dur * safe_fps)))
 
     raw_shots: List[List[Tuple[int, Dict]]] = []
     current_shot: List[Tuple[int, Dict]] = []
@@ -735,6 +801,339 @@ def _sample_face_centers(
     )
 
 
+def _sample_distributed_frames(
+    cv2_mod,
+    np_mod,
+    in_path: str,
+    start_time: float,
+    end_time: float,
+    det_w: int,
+    det_h: int,
+    fps: float,
+    max_samples: int = 14,
+) -> List:
+    """Sample up to max_samples frames evenly across [start_time, end_time] quickly."""
+    clip_dur = max(0.2, end_time - start_time)
+    frame_bytes = det_w * det_h * 3
+
+    # For long clips/full videos (>90s), fast-seek individual timestamps instead of decoding the entire video.
+    if clip_dur > 90.0 and os.path.isfile(in_path):
+        count = max(4, min(max_samples, 12))
+        margin = min(2.0, clip_dur * 0.04)
+        span = max(0.5, clip_dur - 2.0 * margin)
+        frames = []
+        for idx in range(count):
+            frac = idx / float(max(1, count - 1))
+            ts = start_time + margin + span * frac
+            cmd = [
+                "ffmpeg", "-v", "error",
+                "-ss", f"{max(0.0, ts):.3f}",
+                "-i", in_path,
+                "-frames:v", "1",
+                "-vf", f"scale={det_w}:{det_h}:flags=fast_bilinear",
+                "-pix_fmt", "bgr24",
+                "-f", "rawvideo",
+                "pipe:1",
+            ]
+            try:
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12)
+                if res.stdout and len(res.stdout) >= frame_bytes:
+                    arr = np_mod.frombuffer(res.stdout[:frame_bytes], dtype=np_mod.uint8).reshape((det_h, det_w, 3)).copy()
+                    frames.append(arr)
+            except Exception:
+                continue
+        if frames:
+            return frames
+
+    sample_fps = max(0.2, min(2.0, max_samples / max(1.0, clip_dur)))
+    frames = []
+    for frame in _iter_sampled_frames(cv2_mod, np_mod, in_path, start_time, end_time, det_w, det_h, sample_fps, fps):
+        frames.append(frame)
+        if len(frames) >= max_samples:
+            break
+    return frames
+
+
+def _detect_facecam_box(
+    in_path: str,
+    src_w: int,
+    src_h: int,
+    top_w: int,
+    top_h: int,
+    start_time: float,
+    end_time: float,
+    fps: float,
+) -> Tuple[int, int, int, int]:
+    """Detect the persistent streamer facecam region in a gaming video.
+
+    Returns an even-aligned (x, y, w, h) crop rectangle in source pixel coordinates
+    whose aspect ratio matches (top_w / top_h) cleanly. Falls back to the bottom-left
+    corner if no persistent facecam is detected.
+    """
+    top_ar = top_w / float(max(2, top_h))
+    default_w = min(src_w * 0.30, src_h * 0.42 * top_ar)
+    default_h = default_w / top_ar
+    fallback_rect = _clamp_crop_rect(
+        default_w * 0.5 + src_w * 0.02,
+        src_h - default_h * 0.5 - src_h * 0.04,
+        default_w,
+        default_h,
+        src_w,
+        src_h,
+    )
+
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+    except Exception:
+        return fallback_rect
+
+    det_w = min(480, max(160, src_w - (src_w % 2)))
+    det_h = max(90, int(round(src_h * (det_w / float(max(1, src_w))))))
+    det_h = max(2, det_h - (det_h % 2))
+    detector_kind, detector = _create_face_detector(cv2, det_w, det_h)
+    if detector_kind is None:
+        return fallback_rect
+
+    frames = _sample_distributed_frames(
+        cv2, np, in_path, start_time, end_time, det_w, det_h, fps, max_samples=14
+    )
+    if not frames:
+        return fallback_rect
+
+    # Cluster detections by spatial proximity so static webcam overlays beat transient NPC faces.
+    cluster_radius = 0.12 * src_w
+    clusters: List[List[Dict]] = []
+    min_face_w = 0.024 * src_w
+    for frame in frames:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = _detect_faces_in_frame(
+            cv2, detector_kind, detector, frame, gray, det_w, det_h, src_w, src_h, src_h
+        )
+        for f in faces:
+            if f["w"] < min_face_w:
+                continue
+            fx_c = f["x"] + 0.5 * f["w"]
+            fy_c = f["y"] + 0.5 * f["h"]
+            entry = {
+                "cx": fx_c,
+                "cy": fy_c,
+                "w": f["w"],
+                "h": f["h"],
+                "score": float(f.get("score", 0.7)),
+            }
+            placed = False
+            for cl in clusters:
+                mcx = sum(item["cx"] for item in cl) / len(cl)
+                mcy = sum(item["cy"] for item in cl) / len(cl)
+                if math.hypot(fx_c - mcx, fy_c - mcy) <= cluster_radius:
+                    cl.append(entry)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([entry])
+
+    if not clusters:
+        return fallback_rect
+
+    best_cluster: Optional[List[Dict]] = None
+    best_rank = -1.0
+    total_f = float(len(frames))
+    for cl in clusters:
+        n = len(cl)
+        xs = sorted(item["cx"] for item in cl)
+        ys = sorted(item["cy"] for item in cl)
+        med_x = xs[n // 2]
+        med_y = ys[n // 2]
+        med_sc = sorted(item["score"] for item in cl)[n // 2]
+        spread = (
+            sum(abs(item["cx"] - med_x) + abs(item["cy"] - med_y) for item in cl) / max(1, n)
+        )
+        persistence = n / total_f
+        stability = 1.0 / (1.0 + spread / max(1.0, 0.06 * src_w))
+        near_edge = (
+            med_x <= 0.36 * src_w
+            or med_x >= 0.64 * src_w
+            or med_y <= 0.34 * src_h
+            or med_y >= 0.66 * src_h
+        )
+        edge_bonus = 1.45 if near_edge else 0.85
+        rank = persistence * stability * edge_bonus * max(0.3, med_sc)
+        if rank > best_rank:
+            best_rank = rank
+            best_cluster = cl
+
+    if not best_cluster:
+        return fallback_rect
+
+    n = len(best_cluster)
+    med_x = sorted(item["cx"] for item in best_cluster)[n // 2]
+    med_y = sorted(item["cy"] for item in best_cluster)[n // 2]
+    med_w = sorted(item["w"] for item in best_cluster)[n // 2]
+    med_h = sorted(item["h"] for item in best_cluster)[n // 2]
+
+    # Expand comfortably around the face to include head, shoulders, and webcam box framing.
+    box_w = max(med_w * 3.4, src_w * 0.22)
+    box_w = min(src_w * 0.44, box_w)
+    box_h = box_w / top_ar
+    if box_h > src_h * 0.52:
+        box_h = src_h * 0.52
+        box_w = box_h * top_ar
+
+    target_cy = med_y + 0.08 * med_h
+    return _clamp_crop_rect(med_x, target_cy, box_w, box_h, src_w, src_h)
+
+
+def _build_gaming_filter_complex(
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+    facecam_rect: Tuple[int, int, int, int],
+    top_ratio: float = 0.36,
+) -> str:
+    """Build a single-pass FFmpeg filter_complex: facecam on top + centered gameplay below."""
+    top_h = _even(out_h * top_ratio, lo=2, hi=out_h - 2)
+    bot_h = out_h - top_h
+
+    fx, fy, fw, fh = facecam_rect
+    fx, fy, fw, fh = _clamp_crop_rect(fx + fw * 0.5, fy + fh * 0.5, fw, fh, src_w, src_h)
+
+    bot_ar = out_w / float(max(2, bot_h))
+    if (src_w / float(max(2, src_h))) > bot_ar:
+        gh = float(src_h)
+        gw = gh * bot_ar
+    else:
+        gw = float(src_w)
+        gh = gw / bot_ar
+    gx, gy, gw_i, gh_i = _clamp_crop_rect(src_w * 0.5, src_h * 0.5, gw, gh, src_w, src_h)
+
+    return (
+        f"[0:v]split=2[cam_src][game_src];"
+        f"[cam_src]crop={fw}:{fh}:{fx}:{fy},scale={out_w}:{top_h}:flags=lanczos,setsar=1[cam_top];"
+        f"[game_src]crop={gw_i}:{gh_i}:{gx}:{gy},scale={out_w}:{bot_h}:flags=lanczos,setsar=1[game_bot];"
+        f"[cam_top][game_bot]vstack=inputs=2[vout]"
+    )
+
+
+def _detect_podcast_layout(
+    in_path: str,
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+    start_time: float,
+    end_time: float,
+    fps: float,
+) -> Tuple[str, Optional[Tuple[int, int, int, int]], Optional[Tuple[int, int, int, int]]]:
+    """Analyze a podcast segment to choose between 2-speaker 50/50 split or active-speaker tracking."""
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+    except Exception:
+        return ("active_speaker", None, None)
+
+    det_w = min(480, max(160, src_w - (src_w % 2)))
+    det_h = max(90, int(round(src_h * (det_w / float(max(1, src_w))))))
+    det_h = max(2, det_h - (det_h % 2))
+    detector_kind, detector = _create_face_detector(cv2, det_w, det_h)
+    if detector_kind is None:
+        return ("active_speaker", None, None)
+
+    frames = _sample_distributed_frames(
+        cv2, np, in_path, start_time, end_time, det_w, det_h, fps, max_samples=14
+    )
+    if not frames:
+        return ("active_speaker", None, None)
+
+    min_face_w = 0.03 * src_w
+    min_sep = 0.22 * src_w
+    frames_with_faces = 0
+    two_speaker_pairs: List[Tuple[Dict, Dict]] = []
+
+    for frame in frames:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = [
+            f
+            for f in _detect_faces_in_frame(
+                cv2, detector_kind, detector, frame, gray, det_w, det_h, src_w, src_h, src_h
+            )
+            if f["w"] >= min_face_w
+        ]
+        if not faces:
+            continue
+        frames_with_faces += 1
+        if len(faces) >= 2:
+            # Pick the two largest/most confident faces, then order left -> right
+            ranked = sorted(
+                faces,
+                key=lambda f: float(f.get("score", 0.7)) * max(1.0, f["w"] * f["h"]),
+                reverse=True,
+            )[:2]
+            ranked.sort(key=lambda f: f["x"] + 0.5 * f["w"])
+            left_f, right_f = ranked[0], ranked[1]
+            left_cx = left_f["x"] + 0.5 * left_f["w"]
+            right_cx = right_f["x"] + 0.5 * right_f["w"]
+            if (right_cx - left_cx) >= min_sep:
+                two_speaker_pairs.append((left_f, right_f))
+
+    if frames_with_faces == 0 or len(two_speaker_pairs) < max(2, int(math.ceil(0.35 * frames_with_faces))):
+        return ("active_speaker", None, None)
+
+    half_h = _even(out_h / 2.0, lo=2, hi=out_h - 2)
+    panel_ar = out_w / float(max(2, half_h))
+
+    def _speaker_rect(samples: List[Dict]) -> Tuple[int, int, int, int]:
+        n = len(samples)
+        cxs = sorted(s["x"] + 0.5 * s["w"] for s in samples)
+        cys = sorted(s["y"] + 0.5 * s["h"] for s in samples)
+        fws = sorted(s["w"] for s in samples)
+        fhs = sorted(s["h"] for s in samples)
+        med_cx = cxs[n // 2]
+        med_cy = cys[n // 2]
+        med_fh = fhs[n // 2]
+        med_fw = fws[n // 2]
+
+        panel_h = min(float(src_h), max(med_fh * 4.4, float(src_h) * 0.74))
+        panel_w = panel_h * panel_ar
+        max_half_w = min(float(src_w) * 0.58, max(med_fw * 5.2, float(src_w) * 0.46))
+        if panel_w > max_half_w:
+            panel_w = max_half_w
+            panel_h = min(float(src_h), panel_w / panel_ar)
+        target_cy = med_cy + 0.14 * med_fh
+        return _clamp_crop_rect(med_cx, target_cy, panel_w, panel_h, src_w, src_h)
+
+    left_rect = _speaker_rect([pair[0] for pair in two_speaker_pairs])
+    right_rect = _speaker_rect([pair[1] for pair in two_speaker_pairs])
+    return ("split", left_rect, right_rect)
+
+
+def _build_podcast_split_filter_complex(
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+    top_rect: Tuple[int, int, int, int],
+    bot_rect: Tuple[int, int, int, int],
+) -> str:
+    """Build a single-pass FFmpeg filter_complex: 50/50 top/bottom split for 2 podcast speakers."""
+    half_h = _even(out_h / 2.0, lo=2, hi=out_h - 2)
+    bot_h = out_h - half_h
+
+    tx, ty, tw, th = top_rect
+    tx, ty, tw, th = _clamp_crop_rect(tx + tw * 0.5, ty + th * 0.5, tw, th, src_w, src_h)
+
+    bx, by, bw, bh = bot_rect
+    bx, by, bw, bh = _clamp_crop_rect(bx + bw * 0.5, by + bh * 0.5, bw, bh, src_w, src_h)
+
+    return (
+        f"[0:v]split=2[pod_top_src][pod_bot_src];"
+        f"[pod_top_src]crop={tw}:{th}:{tx}:{ty},scale={out_w}:{half_h}:flags=lanczos,setsar=1[pod_top];"
+        f"[pod_bot_src]crop={bw}:{bh}:{bx}:{by},scale={out_w}:{bot_h}:flags=lanczos,setsar=1[pod_bot];"
+        f"[pod_top][pod_bot]vstack=inputs=2[vout]"
+    )
+
+
 _DETECTED_ENCODER_FLAGS: Optional[List[str]] = None
 _ENCODER_LOCK = threading.Lock()
 
@@ -782,8 +1181,8 @@ def _get_encoder_flags() -> List[str]:
 
 def _encode(
     source_path: str,
-    start_time: float,
-    end_time: float,
+    start_time: Optional[float],
+    end_time: Optional[float],
     vf: str,
     enc_flags: List[str],
     out_path: str,
@@ -792,26 +1191,45 @@ def _encode(
     frame_h: int,
     worker_threads: Optional[int] = None,
     cancel_event: Optional[threading.Event] = None,
+    filter_complex: Optional[str] = None,
+    fps_out: Optional[str] = None,
+    audio_bitrate: str = "128k",
 ) -> None:
-    clip_dur = max(0.1, end_time - start_time)
-    clip_timeout = max(75.0, clip_dur * 2.0 + 30.0)
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-ss", f"{start_time:.3f}",
-        # -t is the clip length, which is unambiguous; -to depends on whether
-        # ffmpeg reads it as an input or output timestamp
-        "-t", f"{clip_dur:.3f}",
-        "-i", source_path,
-    ]
+    if start_time is not None and end_time is not None:
+        clip_dur = max(0.1, end_time - start_time)
+        clip_timeout = max(75.0, clip_dur * 2.0 + 30.0)
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", f"{start_time:.3f}",
+            # -t is the clip length, which is unambiguous; -to depends on whether
+            # ffmpeg reads it as an input or output timestamp
+            "-t", f"{clip_dur:.3f}",
+            "-i", source_path,
+        ]
+    else:
+        clip_timeout = FFMPEG_TIMEOUT_SECONDS
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-i", source_path,
+        ]
 
     def _encode_with(flags: List[str]) -> None:
         resolved_flags = _apply_thread_budget(flags, worker_threads) if worker_threads else list(flags)
+        fps_args = ["-r", fps_out] if fps_out in ("30", "60") else []
         tail = [
-            *resolved_flags, "-c:a", "aac", "-b:a", "128k",
+            *fps_args,
+            *resolved_flags, "-c:a", "aac", "-b:a", audio_bitrate,
             "-pix_fmt", "yuv420p",  # 10-bit/HDR sources otherwise produce unplayable clips
             "-avoid_negative_ts", "make_zero",
             "-movflags", "+faststart", out_path,
         ]
+        if filter_complex:
+            _run_ffmpeg(
+                [*cmd, "-filter_complex", filter_complex, "-map", "[vout]", "-map", "0:a?", *tail],
+                timeout=clip_timeout,
+                cancel_event=cancel_event,
+            )
+            return
         if not cues:
             _run_ffmpeg([*cmd, *(["-vf", vf] if vf else []), *tail], timeout=clip_timeout, cancel_event=cancel_event)
             return
@@ -855,6 +1273,7 @@ def crop_clip_local(
     cues: Optional[List[Dict]] = None,
     worker_threads: Optional[int] = None,
     cancel_event: Optional[threading.Event] = None,
+    layout_mode: str = "standard",
 ) -> str:
     """Cut + reframe one highlight in a single fast ffmpeg pass with hardware acceleration."""
     if src_dims is None:
@@ -862,11 +1281,52 @@ def crop_clip_local(
     else:
         src_w, src_h, fps = src_dims
 
+    norm_layout = normalize_layout_mode(layout_mode)
+    effective_ratio = "9:16" if (norm_layout in ("gaming", "podcast") and aspect_ratio in ("16:9", "original")) else aspect_ratio
     padded_end = end_time + 0.25
-    crop_w, crop_h = _crop_box(src_w, src_h, aspect_ratio)
+    crop_w, crop_h = _crop_box(src_w, src_h, effective_ratio)
     enc_flags = _get_encoder_flags()
 
-    if aspect_ratio in ("16:9", "original"):
+    if norm_layout == "gaming":
+        out_w, out_h = _target_output_dims(src_w, src_h, effective_ratio)
+        top_h = _even(out_h * 0.36, lo=2, hi=out_h - 2)
+        facecam_rect = _detect_facecam_box(
+            source_path, src_w, src_h, out_w, top_h, start_time, end_time, fps
+        )
+        fc = _build_gaming_filter_complex(src_w, src_h, out_w, out_h, facecam_rect)
+        print(
+            f"[clip/local] gaming layout facecam={facecam_rect} -> {out_w}x{out_h}",
+            flush=True,
+        )
+        _encode(
+            source_path, start_time, padded_end, "", enc_flags, out_path, None,
+            out_w, out_h, worker_threads=worker_threads, cancel_event=cancel_event,
+            filter_complex=fc,
+        )
+        return out_path
+
+    if norm_layout == "podcast":
+        out_w, out_h = _target_output_dims(src_w, src_h, effective_ratio)
+        pod_kind, top_rect, bot_rect = _detect_podcast_layout(
+            source_path, src_w, src_h, out_w, out_h, start_time, end_time, fps
+        )
+        if pod_kind == "split" and top_rect is not None and bot_rect is not None:
+            fc = _build_podcast_split_filter_complex(src_w, src_h, out_w, out_h, top_rect, bot_rect)
+            print(
+                f"[clip/local] podcast 2-speaker split top={top_rect} bot={bot_rect} -> {out_w}x{out_h}",
+                flush=True,
+            )
+            _encode(
+                source_path, start_time, padded_end, "", enc_flags, out_path, None,
+                out_w, out_h, worker_threads=worker_threads, cancel_event=cancel_event,
+                filter_complex=fc,
+            )
+            return out_path
+        # Single speaker or alternating close-up cameras: run active-speaker face tracking
+        use_face_detect = True
+        print("[clip/local] podcast single-camera active speaker tracking", flush=True)
+
+    if effective_ratio in ("16:9", "original"):
         # Native aspect ratio: subclip directly (face tracking has no crop slack)
         _encode(
             source_path, start_time, padded_end, "", enc_flags, out_path, cues,
@@ -925,6 +1385,112 @@ def crop_clip_local(
     return out_path
 
 
+def render_full_video_layout(
+    source_path: str,
+    out_path: str,
+    aspect_ratio: str = "9:16",
+    layout_mode: str = "standard",
+    use_face_detect: bool = False,
+    fps_out: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> str:
+    """Reframe a full-length video with Gaming, Podcast, or Face Track framing in one pass."""
+    src_w, src_h, fps = _probe_dims(source_path)
+    duration = _probe_duration(source_path)
+    sample_end = duration if duration > 0.5 else 30.0
+
+    norm_layout = normalize_layout_mode(layout_mode)
+    effective_ratio = "9:16" if (norm_layout in ("gaming", "podcast") and aspect_ratio in ("16:9", "original")) else aspect_ratio
+    out_w, out_h = _target_output_dims(src_w, src_h, effective_ratio)
+    enc_flags = _get_encoder_flags()
+
+    if norm_layout == "gaming":
+        top_h = _even(out_h * 0.36, lo=2, hi=out_h - 2)
+        facecam_rect = _detect_facecam_box(
+            source_path, src_w, src_h, out_w, top_h, 0.0, sample_end, fps
+        )
+        fc = _build_gaming_filter_complex(src_w, src_h, out_w, out_h, facecam_rect)
+        print(
+            f"[video/layout] gaming full video facecam={facecam_rect} -> {out_w}x{out_h}",
+            flush=True,
+        )
+        _encode(
+            source_path, None, None, "", enc_flags, out_path, None,
+            out_w, out_h, cancel_event=cancel_event, filter_complex=fc,
+            fps_out=fps_out, audio_bitrate="192k",
+        )
+        return out_path
+
+    if norm_layout == "podcast":
+        pod_kind, top_rect, bot_rect = _detect_podcast_layout(
+            source_path, src_w, src_h, out_w, out_h, 0.0, sample_end, fps
+        )
+        if pod_kind == "split" and top_rect is not None and bot_rect is not None:
+            fc = _build_podcast_split_filter_complex(src_w, src_h, out_w, out_h, top_rect, bot_rect)
+            print(
+                f"[video/layout] podcast 2-speaker split full video -> {out_w}x{out_h}",
+                flush=True,
+            )
+            _encode(
+                source_path, None, None, "", enc_flags, out_path, None,
+                out_w, out_h, cancel_event=cancel_event, filter_complex=fc,
+                fps_out=fps_out, audio_bitrate="192k",
+            )
+            return out_path
+        use_face_detect = True
+        print("[video/layout] podcast single-camera active speaker full video", flush=True)
+
+    crop_w, crop_h = _crop_box(src_w, src_h, effective_ratio)
+    scale_tail = f",scale={out_w}:{out_h}:flags=lanczos,setsar=1" if (crop_w != out_w or crop_h != out_h) else ",setsar=1"
+
+    if use_face_detect and effective_ratio not in ("16:9", "original"):
+        centers = _sample_face_centers(source_path, src_w, src_h, crop_w, crop_h, 0.0, sample_end, fps)
+        unique_positions = set(centers)
+        if len(unique_positions) <= 1:
+            x0, y0 = centers[0]
+            _encode(
+                source_path, None, None, f"crop={crop_w}:{crop_h}:{x0}:{y0}{scale_tail}",
+                enc_flags, out_path, None, out_w, out_h,
+                cancel_event=cancel_event, fps_out=fps_out, audio_bitrate="192k",
+            )
+            return out_path
+
+        sendcmd_path = out_path + ".sendcmd.txt"
+        with open(sendcmd_path, "w", encoding="utf-8") as f:
+            last_xy: Optional[Tuple[int, int]] = None
+            for i, (x0, y0) in enumerate(centers):
+                if last_xy is not None and (x0, y0) == last_xy:
+                    continue
+                t = i / fps if fps else 0.0
+                f.write(f"{t:.5f} [enter] crop@c x {x0}, [enter] crop@c y {y0};\n")
+                last_xy = (x0, y0)
+
+        crop_filter = f"crop@c={crop_w}:{crop_h}:{centers[0][0]}:{centers[0][1]}"
+        escaped_path = _escape_filter_path(sendcmd_path)
+        if "\n" not in escaped_path and "\r" not in escaped_path:
+            vf = f"sendcmd=f={escaped_path},{crop_filter}{scale_tail}"
+            try:
+                _encode(
+                    source_path, None, None, vf, enc_flags, out_path, None, out_w, out_h,
+                    cancel_event=cancel_event, fps_out=fps_out, audio_bitrate="192k",
+                )
+            finally:
+                if os.path.exists(sendcmd_path):
+                    os.remove(sendcmd_path)
+            return out_path
+        if os.path.exists(sendcmd_path):
+            os.remove(sendcmd_path)
+
+    x0 = max(0, (src_w - crop_w) // 2)
+    y0 = max(0, (src_h - crop_h) // 2)
+    _encode(
+        source_path, None, None, f"crop={crop_w}:{crop_h}:{x0}:{y0}{scale_tail}",
+        enc_flags, out_path, None, out_w, out_h,
+        cancel_event=cancel_event, fps_out=fps_out, audio_bitrate="192k",
+    )
+    return out_path
+
+
 def crop_highlights_local(
     source_path: str,
     highlights: List[Dict],
@@ -934,6 +1500,7 @@ def crop_highlights_local(
     on_progress: Optional[Callable[[int, int], None]] = None,
     transcript_segments: Optional[List[Dict]] = None,
     cancel_event: Optional[threading.Event] = None,
+    layout_mode: str = "standard",
 ) -> List[Dict]:
     out_dir = out_dir or local_output_dir()
     if "=" in str(out_dir) or not str(out_dir).strip():
@@ -942,10 +1509,15 @@ def crop_highlights_local(
 
     src_dims = _probe_dims(source_path)
     enc_flags = _get_encoder_flags()
-    effective_face_detect = bool(use_face_detect and aspect_ratio not in ("16:9", "original"))
+    norm_layout = normalize_layout_mode(layout_mode)
+    effective_ratio = "9:16" if (norm_layout in ("gaming", "podcast") and aspect_ratio in ("16:9", "original")) else aspect_ratio
+    effective_face_detect = bool(
+        (use_face_detect or norm_layout in ("gaming", "podcast"))
+        and effective_ratio not in ("16:9", "original")
+    )
     print(
         f"[clip/local] source={src_dims[0]}x{src_dims[1]} @ {src_dims[2]:.1f}fps, "
-        f"target_ratio={aspect_ratio}, face_detect={effective_face_detect}, total_clips={len(highlights)}",
+        f"target_ratio={effective_ratio}, layout={norm_layout}, face_detect={effective_face_detect}, total_clips={len(highlights)}",
         flush=True,
     )
 
@@ -970,7 +1542,7 @@ def crop_highlights_local(
         out_path = os.path.join(out_dir, f"short_{idx:02d}.mp4")
         print(
             f"[clip/local] starting clip {idx}/{len(highlights)}: {h.get('title', '(untitled)')} "
-            f"[{float(h['start_time']):.1f}s - {float(h['end_time']):.1f}s]",
+            f"[{float(h['start_time']):.1f}s - {float(h['end_time']):.1f}s] layout={norm_layout}",
             flush=True,
         )
         try:
@@ -978,7 +1550,7 @@ def crop_highlights_local(
                 source_path,
                 float(h["start_time"]),
                 float(h["end_time"]),
-                aspect_ratio,
+                effective_ratio,
                 out_path,
                 use_face_detect=effective_face_detect,
                 src_dims=src_dims,
@@ -987,6 +1559,7 @@ def crop_highlights_local(
                 ),
                 worker_threads=worker_threads,
                 cancel_event=cancel_event,
+                layout_mode=norm_layout,
             )
             print(f"[clip/local] finished clip {idx}/{len(highlights)} -> {out_path}", flush=True)
             return {**h, "clip_url": out_path}

@@ -1523,7 +1523,21 @@ def _split_two_balanced_lines(text: str) -> List[str]:
     return [" ".join(words[:best_idx]), " ".join(words[best_idx:])]
 
 
-def _build_selene_ass(
+STUDIO_SUBTITLE_STYLES = ("selene", "pulse", "neon", "box", "editorial")
+
+
+def normalize_studio_subtitle_style(style: Any) -> str:
+    cleaned = str(style or "off").strip().lower()
+    if cleaned in STUDIO_SUBTITLE_STYLES:
+        return cleaned
+    return "off"
+
+
+def is_active_subtitle_style(style: Any) -> bool:
+    return normalize_studio_subtitle_style(style) in STUDIO_SUBTITLE_STYLES
+
+
+def _build_studio_subtitle_ass(
     cues: List[Dict[str, Any]],
     trim_start: float,
     trim_end: float,
@@ -1532,10 +1546,47 @@ def _build_selene_ass(
     size_scale: float,
     pos_x_pct: float,
     pos_y_pct: float,
+    style: str = "selene",
 ) -> str:
-    font_px = max(14, int(round(height * 0.034 * size_scale)))
+    norm_style = normalize_studio_subtitle_style(style)
+    if norm_style == "off":
+        norm_style = "selene"
+
+    base_font_ratio = 0.036 if norm_style in ("pulse", "neon") else 0.034
+    font_px = max(14, int(round(height * base_font_ratio * size_scale)))
     pos_x = int(round((pos_x_pct / 100.0) * width))
     pos_y = int(round((pos_y_pct / 100.0) * height))
+
+    if norm_style == "pulse":
+        style_name = "Pulse"
+        style_line = (
+            f"Style: Pulse,Montserrat,{font_px},&H00FFFFFF,&H00FFFFFF,&H00000000,&H78000000,"
+            f"-1,0,0,0,102,100,0.4,0,1,4.2,2.6,5,36,36,24,1"
+        )
+    elif norm_style == "neon":
+        style_name = "Neon"
+        style_line = (
+            f"Style: Neon,Montserrat,{font_px},&H00FFFFFF,&H00FFFFFF,&H000B1410,&H80000000,"
+            f"-1,0,0,0,100,100,0.5,0,1,3.2,1.8,5,36,36,24,1"
+        )
+    elif norm_style == "box":
+        style_name = "CinemaBox"
+        style_line = (
+            f"Style: CinemaBox,Montserrat,{font_px},&H00FFFFFF,&H00FFFFFF,&H48000000,&H48000000,"
+            f"-1,0,0,0,100,100,0.0,0,3,10.0,0.0,5,36,36,24,1"
+        )
+    elif norm_style == "editorial":
+        style_name = "Editorial"
+        style_line = (
+            f"Style: Editorial,Georgia,{font_px},&H00E2EFF5,&H00E2EFF5,&H85000000,&H95000000,"
+            f"0,-1,0,0,100,100,0.6,0,1,0.9,2.2,5,36,36,24,1"
+        )
+    else:
+        style_name = "Selene"
+        style_line = (
+            f"Style: Selene,Montserrat,{font_px},&H00FFFFFF,&H00FFFFFF,&H70000000,&H90000000,"
+            f"0,0,0,0,100,100,-0.4,0,1,1.2,2.2,5,36,36,24,1"
+        )
 
     header = "\n".join(
         [
@@ -1548,7 +1599,7 @@ def _build_selene_ass(
             "",
             "[V4+ Styles]",
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-            f"Style: Selene,Montserrat,{font_px},&H00FFFFFF,&H00FFFFFF,&H70000000,&H90000000,0,0,0,0,100,100,-0.4,0,1,1.2,2.2,5,36,36,24,1",
+            style_line,
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -1565,6 +1616,7 @@ def _build_selene_ass(
     ):
         valid_cues = valid_cues[1:]
 
+    uppercase = norm_style in ("pulse", "neon")
     last_event_end = 0.0
     for q in valid_cues:
         q_start = max(trim_start, float(q.get("start", 0.0)))
@@ -1574,13 +1626,81 @@ def _build_selene_ass(
         if rel_end <= rel_start + 0.02:
             continue
         last_event_end = rel_end
-        lines = _split_two_balanced_lines(str(q.get("text") or ""))
+        raw_text = str(q.get("text") or "")
+        if uppercase:
+            raw_text = raw_text.upper()
+        lines = _split_two_balanced_lines(raw_text)
         if not lines:
             continue
         pos_tag = rf"{{\an5\pos({pos_x},{pos_y})}}"
+        if norm_style in ("pulse", "neon"):
+            # Word-by-word viral highlight synced across balanced 1-2 lines
+            line_words = [ln.split() for ln in lines if ln.strip()]
+            flat_words = [w for lw in line_words for w in lw]
+            if not flat_words:
+                continue
+            weights = [max(2, len(w)) for w in flat_words]
+            total_w = float(sum(weights))
+            span = rel_end - rel_start
+            cur_t = rel_start
+            for active_idx, wt in enumerate(weights):
+                next_t = rel_end if active_idx == len(weights) - 1 else min(rel_end, cur_t + span * (wt / total_w))
+                if next_t <= cur_t + 0.015:
+                    cur_t = next_t
+                    continue
+                built_lines: List[str] = []
+                glow_lines: List[str] = []
+                cursor = 0
+                for lw in line_words:
+                    seg_parts: List[str] = []
+                    glow_parts: List[str] = []
+                    for w in lw:
+                        ew = _escape_ass_text(w)
+                        if cursor == active_idx:
+                            if norm_style == "pulse":
+                                seg_parts.append(
+                                    rf"{{\b1\c&H0035E1FF&\3c&H00000000&\fscx114\fscy114\t(0,85,\fscx106\fscy106)}}{ew}{{\r{style_name}}}"
+                                )
+                            else:
+                                # Neon: bright mint-cyan active word + dedicated blurred glow layer
+                                seg_parts.append(
+                                    rf"{{\b1\c&H00B7E76E&\3c&H00265E42&\fscx108\fscy108\t(0,85,\fscx103\fscy103)}}{ew}{{\r{style_name}}}"
+                                )
+                                glow_parts.append(
+                                    rf"{{\b1\c&H0099D334&\3c&H0099D334&\bord6\blur8\alpha&H55&\fscx108\fscy108\t(0,85,\fscx103\fscy103)}}{ew}{{\r{style_name}}}"
+                                )
+                        else:
+                            seg_parts.append(rf"{{\b1\c&H00FFFFFF&}}{ew}")
+                            if norm_style == "neon":
+                                glow_parts.append(rf"{{\b1\alpha&HFF&}}{ew}")
+                        cursor += 1
+                    built_lines.append(" ".join(seg_parts))
+                    if norm_style == "neon":
+                        glow_lines.append(" ".join(glow_parts))
+                if norm_style == "neon":
+                    glow_txt = pos_tag + r"\N".join(glow_lines)
+                    events.append(
+                        f"Dialogue: 0,{_ass_timestamp(cur_t)},{_ass_timestamp(next_t)},{style_name},,0,0,0,,{glow_txt}"
+                    )
+                    fg_txt = pos_tag + r"\N".join(built_lines)
+                    events.append(
+                        f"Dialogue: 1,{_ass_timestamp(cur_t)},{_ass_timestamp(next_t)},{style_name},,0,0,0,,{fg_txt}"
+                    )
+                else:
+                    fg_txt = pos_tag + r"\N".join(built_lines)
+                    events.append(
+                        f"Dialogue: 0,{_ass_timestamp(cur_t)},{_ass_timestamp(next_t)},{style_name},,0,0,0,,{fg_txt}"
+                    )
+                cur_t = next_t
+            continue
+
         if len(lines) == 1:
-            txt = rf"{pos_tag}{{\b1}}{_escape_ass_text(lines[0])}"
-            events.append(f"Dialogue: 0,{_ass_timestamp(rel_start)},{_ass_timestamp(rel_end)},Selene,,0,0,0,,{txt}")
+            l0 = _escape_ass_text(lines[0])
+            if norm_style == "editorial":
+                txt = rf"{pos_tag}{{\i1}}{l0}"
+            else:
+                txt = rf"{pos_tag}{{\b1}}{l0}"
+            events.append(f"Dialogue: 0,{_ass_timestamp(rel_start)},{_ass_timestamp(rel_end)},{style_name},,0,0,0,,{txt}")
         else:
             raw_split = q.get("splitTime")
             split_abs = _safe_float(raw_split, -1.0) if raw_split is not None else -1.0
@@ -1591,14 +1711,35 @@ def _build_selene_ass(
                 mid = rel_start + (rel_end - rel_start) * char_ratio
             l1 = _escape_ass_text(lines[0])
             l2 = _escape_ass_text(lines[1])
-            # First half: line 1 bold, line 2 regular
-            t1 = rf"{pos_tag}{{\b1\alpha&H00&}}{l1}\N{{\b0\alpha&H1E&}}{l2}"
-            # Second half: line 1 regular, line 2 bold
-            t2 = rf"{pos_tag}{{\b0\alpha&H1E&}}{l1}\N{{\b1\alpha&H00&}}{l2}"
-            events.append(f"Dialogue: 0,{_ass_timestamp(rel_start)},{_ass_timestamp(mid)},Selene,,0,0,0,,{t1}")
-            events.append(f"Dialogue: 0,{_ass_timestamp(mid)},{_ass_timestamp(rel_end)},Selene,,0,0,0,,{t2}")
+            if norm_style == "box":
+                t1 = rf"{pos_tag}{{\b1\alpha&H00&}}{l1}\N{{\b1\alpha&H30&}}{l2}"
+                t2 = rf"{pos_tag}{{\b1\alpha&H30&}}{l1}\N{{\b1\alpha&H00&}}{l2}"
+            elif norm_style == "editorial":
+                t1 = rf"{pos_tag}{{\i1\alpha&H00&}}{l1}\N{{\i1\alpha&H38&}}{l2}"
+                t2 = rf"{pos_tag}{{\i1\alpha&H38&}}{l1}\N{{\i1\alpha&H00&}}{l2}"
+            else:
+                # Selene: first half line 1 bold, line 2 regular; second half inverted
+                t1 = rf"{pos_tag}{{\b1\alpha&H00&}}{l1}\N{{\b0\alpha&H1E&}}{l2}"
+                t2 = rf"{pos_tag}{{\b0\alpha&H1E&}}{l1}\N{{\b1\alpha&H00&}}{l2}"
+            events.append(f"Dialogue: 0,{_ass_timestamp(rel_start)},{_ass_timestamp(mid)},{style_name},,0,0,0,,{t1}")
+            events.append(f"Dialogue: 0,{_ass_timestamp(mid)},{_ass_timestamp(rel_end)},{style_name},,0,0,0,,{t2}")
 
     return header + "\n" + "\n".join(events) + "\n"
+
+
+def _build_selene_ass(
+    cues: List[Dict[str, Any]],
+    trim_start: float,
+    trim_end: float,
+    width: int,
+    height: int,
+    size_scale: float,
+    pos_x_pct: float,
+    pos_y_pct: float,
+) -> str:
+    return _build_studio_subtitle_ass(
+        cues, trim_start, trim_end, width, height, size_scale, pos_x_pct, pos_y_pct, style="selene"
+    )
 
 
 def _escape_ffmpeg_filter_path(path: str) -> str:
@@ -3463,7 +3604,8 @@ def export_studio_clip(
     clip_span = max(0.5, trim_end - trim_start)
 
     muted = bool(edit_payload.get("muted", False))
-    sub_style = str(edit_payload.get("subStyle") or "none")
+    sub_style = normalize_studio_subtitle_style(edit_payload.get("subStyle"))
+    sub_active = is_active_subtitle_style(sub_style)
     sub_size = str(edit_payload.get("subSize") or "medium")
     custom_scale = max(45, min(200, int(edit_payload.get("customScale", 100))))
     if sub_size == "small":
@@ -3517,7 +3659,7 @@ def export_studio_clip(
             "size_scale": size_scale,
             "pos_x": pos_x,
             "pos_y": pos_y,
-            "cues": cues if sub_style == "selene" else [],
+            "cues": cues if sub_active else [],
             "music_slice_start": round(music_slice_start, 3),
             "music_vol": round(music_vol, 3),
         },
@@ -3533,8 +3675,10 @@ def export_studio_clip(
     ass_tmp: Optional[str] = None
     try:
         vf_parts: List[str] = []
-        if sub_style == "selene" and cues:
-            ass_content = _build_selene_ass(cues, trim_start, trim_end, width, height, size_scale, pos_x, pos_y)
+        if sub_active and cues:
+            ass_content = _build_studio_subtitle_ass(
+                cues, trim_start, trim_end, width, height, size_scale, pos_x, pos_y, style=sub_style
+            )
             fd, ass_tmp = tempfile.mkstemp(prefix="luna_studio_", suffix=".ass")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(ass_content)

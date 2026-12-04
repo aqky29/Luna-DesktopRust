@@ -1130,7 +1130,11 @@ def _probe_source_fps(input_path: str) -> Optional[float]:
 
 
 def _evaluate_video_reencode(
-    input_path: str, ratio: str = "original", fps: str = "auto"
+    input_path: str,
+    ratio: str = "original",
+    fps: str = "auto",
+    layout_mode: str = "standard",
+    use_face_detect: bool = False,
 ) -> Tuple[bool, Optional[float], Optional[str]]:
     """Decide whether FFmpeg re-encoding is genuinely needed.
 
@@ -1138,7 +1142,10 @@ def _evaluate_video_reencode(
     - Native 60 FPS streams already satisfy target ``60`` without re-encoding.
     - Lower-FPS sources (<50 fps) are never fake-upsampled to 60 FPS via frame duplication.
     - Target ``30`` only re-encodes when the downloaded stream actually exceeds 33 FPS.
+    - Podcast and Gaming layouts always trigger re-encoding into vertical framing.
     """
+    norm_layout = str(layout_mode or "standard").strip().lower()
+    special_layout = norm_layout in ("podcast", "gaming")
     ratio_changed = ratio not in ("original", "source", "", None)
     target_fps = fps if fps in ("60", "30") else "auto"
     src_fps = _probe_source_fps(input_path) if target_fps != "auto" else None
@@ -1147,44 +1154,81 @@ def _evaluate_video_reencode(
     if target_fps == "30" and src_fps is not None and src_fps > 33.0:
         effective_fps_flag = "30"
 
-    needs_reencode = ratio_changed or (effective_fps_flag is not None)
+    needs_reencode = (
+        special_layout
+        or ratio_changed
+        or (use_face_detect and ratio_changed)
+        or (effective_fps_flag is not None)
+    )
     return needs_reencode, src_fps, effective_fps_flag
 
 
-def format_video_target(input_path: str, ratio: str = "original", fps: str = "auto", cancel_event: Optional[threading.Event] = None) -> str:
+def format_video_target(
+    input_path: str,
+    ratio: str = "original",
+    fps: str = "auto",
+    cancel_event: Optional[threading.Event] = None,
+    layout_mode: str = "standard",
+    use_face_detect: bool = False,
+) -> str:
     """
-    Format full video to target aspect ratio (original, 9:16, 3:4, 1:1) and FPS (auto, 60, 30).
-    Skips redundant re-encoding when aspect ratio is unchanged and FPS already matches
+    Format full video to target aspect ratio (original, 9:16, 3:4, 1:1), framing layout
+    (standard, podcast, gaming), and FPS (auto, 60, 30).
+    Skips redundant re-encoding when aspect ratio/layout is unchanged and FPS already matches
     (or cannot be natively upsampled).
     """
-    needs_reencode, _, effective_fps = _evaluate_video_reencode(input_path, ratio=ratio, fps=fps)
+    norm_layout = str(layout_mode or "standard").strip().lower()
+    if norm_layout not in ("podcast", "gaming"):
+        norm_layout = "standard"
+    effective_ratio = "9:16" if (norm_layout in ("podcast", "gaming") and ratio in ("original", "16:9", "", None)) else ratio
+
+    needs_reencode, _, effective_fps = _evaluate_video_reencode(
+        input_path,
+        ratio=effective_ratio,
+        fps=fps,
+        layout_mode=norm_layout,
+        use_face_detect=use_face_detect,
+    )
     if not needs_reencode:
         return input_path
 
     base_dir = os.path.dirname(input_path)
     base_name, _ = os.path.splitext(os.path.basename(input_path))
-    ratio_tag = ratio.replace(":", "x") if ratio != "original" else ""
+    ratio_tag = effective_ratio.replace(":", "x") if effective_ratio != "original" else ""
+    layout_tag = norm_layout if norm_layout != "standard" else ("facetrack" if use_face_detect and ratio_tag else "")
     fps_tag = f"{effective_fps}fps" if effective_fps else ""
-    suffix = f"_{ratio_tag}" if ratio_tag else ""
-    if fps_tag:
-        suffix += f"_{fps_tag}"
+    parts = [p for p in (ratio_tag, layout_tag, fps_tag) if p]
+    suffix = ("_" + "_".join(parts)) if parts else ""
     out_path = os.path.join(base_dir, f"{base_name}{suffix}.mp4")
+
+    if norm_layout in ("gaming", "podcast") or (use_face_detect and effective_ratio in ("9:16", "3:4", "1:1")):
+        from .clipper.clipper import render_full_video_layout
+
+        return render_full_video_layout(
+            input_path,
+            out_path,
+            aspect_ratio=effective_ratio,
+            layout_mode=norm_layout,
+            use_face_detect=use_face_detect,
+            fps_out=effective_fps,
+            cancel_event=cancel_event,
+        )
 
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", input_path]
 
     vf_filters = []
-    if ratio in ("9:16", "916", "3:4", "34", "1:1", "11"):
+    if effective_ratio in ("9:16", "916", "3:4", "34", "1:1", "11"):
         src_h = _probe_source_height(input_path)
         upscale_ok = src_h is None or src_h >= 1080
-        if ratio in ("9:16", "916"):
+        if effective_ratio in ("9:16", "916"):
             vf_filters.append(
                 "crop=ih*9/16:ih,scale=1080:1920" if upscale_ok else "crop=trunc(ih*9/16/2)*2:trunc(ih/2)*2,setsar=1"
             )
-        elif ratio in ("3:4", "34"):
+        elif effective_ratio in ("3:4", "34"):
             vf_filters.append(
                 "crop=ih*3/4:ih,scale=810:1080" if upscale_ok else "crop=trunc(ih*3/4/2)*2:trunc(ih/2)*2,setsar=1"
             )
-        elif ratio in ("1:1", "11"):
+        elif effective_ratio in ("1:1", "11"):
             vf_filters.append(
                 "crop=min(iw\\,ih):min(iw\\,ih),scale=1080:1080"
                 if upscale_ok
@@ -1224,6 +1268,7 @@ class ProcessRequest(BaseModel):
     num_clips: int = Field(5, ge=1, le=20)
     aspect_ratio: str = "9:16"
     use_face_detect: bool = False
+    layout_mode: str = "standard"
     quality: str = "1080"
     fps: Optional[str] = "auto"
     clip_language: Optional[str] = None
@@ -1271,9 +1316,21 @@ class ProcessRequest(BaseModel):
         cleaned = " ".join(str(value).split()).strip()
         return cleaned[:80] or None
 
+    @field_validator("layout_mode")
+    @classmethod
+    def _check_layout_mode(cls, value: Optional[str]) -> str:
+        cleaned = str(value or "standard").strip().lower()
+        if cleaned not in ("standard", "podcast", "gaming"):
+            raise ValueError("Unsupported layout_mode; use 'standard', 'podcast', or 'gaming'")
+        return cleaned
+
     @model_validator(mode="after")
     def _normalize_face_detect(self) -> "ProcessRequest":
-        if self.aspect_ratio in ("16:9", "original"):
+        if self.layout_mode in ("podcast", "gaming"):
+            if self.aspect_ratio in ("16:9", "original"):
+                self.aspect_ratio = "9:16"
+            self.use_face_detect = True
+        elif self.aspect_ratio in ("16:9", "original"):
             self.use_face_detect = False
         return self
 
@@ -1341,6 +1398,12 @@ async def index():
 async def guide_page():
     # The guide lives in a tab of the main page; this keeps old links working.
     return RedirectResponse("/#guide")
+
+
+@app.get("/api/health")
+async def api_health():
+    from .__version__ import __version__
+    return {"ok": True, "version": __version__}
 
 
 
@@ -2321,10 +2384,17 @@ def _worker_process(job_id: str, req: ProcessRequest):
                     jobs[job_id]["download_speed"] = ""
                     jobs[job_id]["download_eta"] = ""
                     ratio_label = req.aspect_ratio or "9:16"
+                    layout_suffix = (
+                        " (Gaming facecam + gameplay)"
+                        if req.layout_mode == "gaming"
+                        else " (Podcast framing)"
+                        if req.layout_mode == "podcast"
+                        else " (vertical crop)"
+                    )
                     jobs[job_id]["stage_detail"] = (
                         "Rendering 16:9 clips..."
                         if ratio_label in ("16:9", "original")
-                        else f"Rendering {ratio_label} clips (vertical crop)..."
+                        else f"Rendering {ratio_label} clips{layout_suffix}..."
                     )
                 elif stage == "saving":
                     _set_progress(96.0)
@@ -2345,6 +2415,7 @@ def _worker_process(job_id: str, req: ProcessRequest):
                 out_dir=job_output_dir,
                 progress_hook=progress_hook,
                 cancel_event=cancel_event,
+                layout_mode=req.layout_mode,
             )
 
             if jobs.get(job_id, {}).get("cancelled"):
@@ -2445,21 +2516,36 @@ def _worker_process(job_id: str, req: ProcessRequest):
                 file_path,
                 ratio=req.aspect_ratio,
                 fps=req_fps,
+                layout_mode=req.layout_mode,
+                use_face_detect=req.use_face_detect,
             )
             if actual_reencode:
                 jobs[job_id]["stage"] = "rendering"
                 fps_label = eff_fps or (f"{int(round(probed_fps))}" if probed_fps else "auto")
-                jobs[job_id]["stage_detail"] = f"Re-encoding to {req.aspect_ratio} ({fps_label} FPS)"
+                layout_note = (
+                    " Gaming layout"
+                    if req.layout_mode == "gaming"
+                    else " Podcast layout"
+                    if req.layout_mode == "podcast"
+                    else " Face Track"
+                    if req.use_face_detect
+                    else ""
+                )
+                jobs[job_id]["stage_detail"] = f"Rendering {req.aspect_ratio}{layout_note} ({fps_label} FPS)"
                 jobs[job_id]["progress"] = 70.0
                 jobs[job_id]["download_speed"] = ""
                 jobs[job_id]["download_eta"] = ""
-                jobs[job_id]["logs"].append(f"Converting video to {req.aspect_ratio} aspect ratio ({fps_label} FPS)...")
+                jobs[job_id]["logs"].append(
+                    f"Converting video to {req.aspect_ratio}{layout_note} ({fps_label} FPS)..."
+                )
                 try:
                     file_path = format_video_target(
                         file_path,
                         ratio=req.aspect_ratio,
                         fps=req_fps,
                         cancel_event=cancel_event,
+                        layout_mode=req.layout_mode,
+                        use_face_detect=req.use_face_detect,
                     )
                 except Exception as fmt_err:
                     print(f"[Format Video Error] {fmt_err}", flush=True)
